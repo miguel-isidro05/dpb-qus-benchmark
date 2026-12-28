@@ -2,8 +2,8 @@ classdef MediumConfigurationLogic
     % Configuración única de medios acústicos para la GUI y su preview.
     methods (Static)
         function config = defaultConfig()
-            background = MediumConfigurationLogic.region(1595, 1060, 0.50, 0.04);
-            inclusion = MediumConfigurationLogic.region(1595, 1060, 1.00, 0.04);
+            background = MediumConfigurationLogic.region(1540, 1060, 0.50, 0.04);
+            inclusion = MediumConfigurationLogic.region(1540, 1060, 1.00, 0.04);
             config = struct( ...
                 'kind', 'homogeneous', ...
                 'background', background, ...
@@ -11,22 +11,27 @@ classdef MediumConfigurationLogic
                 'layers', MediumConfigurationLogic.defaultLayers(background), ...
                 'alpha_power', 1, ...
                 'alpha_mode', 'no_dispersion', ...
+                'bon_a', 0, ... % 0 mantiene el modelo lineal de los perfiles previos.
                 'sound_speed_ref', 1540);
         end
 
         function config = forModel(config, model)
-            config.kind = MediumConfigurationLogic.kindFromModel(model);
+            requestedKind = MediumConfigurationLogic.kindFromModel(model);
+            sameKind = strcmp(config.kind, requestedKind);
+            config.kind = requestedKind;
             if isempty(config.inclusions)
                 config.inclusions = MediumConfigurationLogic.defaultInclusion(config.background);
             end
             if isempty(config.layers)
                 config.layers = MediumConfigurationLogic.defaultLayers(config.background);
             end
-            if strcmp(config.kind, 'single_circle')
+            % Al cambiar de modelo, prepara su geometría inicial. Al volver
+            % a leer el mismo modelo, conserva la inclusión que editó el usuario.
+            if ~sameKind && strcmp(config.kind, 'single_circle')
                 config.inclusions(1).shape = 'circle';
                 config.inclusions(1).geometry_mm = [7, 0];
                 config.inclusions(1).center_mm = [0, NaN];
-            elseif strcmp(config.kind, 'single_shape')
+            elseif ~sameKind && strcmp(config.kind, 'single_shape')
                 config.inclusions(1).shape = 'ellipse';
                 config.inclusions(1).geometry_mm = [7, 4];
                 config.inclusions(1).center_mm = [0, NaN];
@@ -85,9 +90,13 @@ classdef MediumConfigurationLogic
 
         function [soundSpeed, density, acs] = maps(config, axialMm, lateralMm, seed)
             [z, x] = ndgrid(axialMm, lateralMm);
-            soundSpeed = config.background.sound_speed * ones(size(z));
+            % Esta es una realización de vista previa en una malla reducida.
+            % Como addRegionSimu, cada región sortea mapas independientes
+            % para velocidad y densidad antes de aplicar su máscara.
+            stream = RandStream('mt19937ar', 'Seed', max(0, round(seed)));
+            [soundSpeed, density] = MediumConfigurationLogic.regionMaps( ...
+                config.background, size(z), stream);
             acs = config.background.acs * ones(size(z));
-            density = MediumConfigurationLogic.densityMap(config.background, size(z), seed);
             switch config.kind
                 case {'single_circle', 'single_shape', 'multiple'}
                     count = 1;
@@ -97,6 +106,10 @@ classdef MediumConfigurationLogic
                         center = item.center_mm;
                         if isnan(center(2)), center(2) = mean(axialMm); end
                         mask = MediumConfigurationLogic.shapeMask(x, z, item, center);
+                        [regionalSpeed, regionalDensity] = ...
+                            MediumConfigurationLogic.regionMaps(item.acoustic, size(z), stream);
+                        soundSpeed(mask) = regionalSpeed(mask);
+                        density(mask) = regionalDensity(mask);
                         acs(mask) = item.acoustic.acs;
                     end
                 case 'layers'
@@ -107,7 +120,21 @@ classdef MediumConfigurationLogic
                     for index = 1:numel(config.layers)
                         layer = config.layers(index);
                         upper = lower + layer.thickness_mm;
-                        if index == numel(config.layers), mask = z >= lower; else, mask = z >= lower & z < upper; end
+                        % La primera capa ya existe como fondo cuando sus
+                        % propiedades coinciden; no se vuelve a sortear.
+                        if index == 1 && isequal(layer.acoustic, config.background)
+                            lower = upper;
+                            continue
+                        end
+                        if index == numel(config.layers)
+                            mask = z > lower;
+                        else
+                            mask = z > lower & z <= upper;
+                        end
+                        [regionalSpeed, regionalDensity] = ...
+                            MediumConfigurationLogic.regionMaps(layer.acoustic, size(z), stream);
+                        soundSpeed(mask) = regionalSpeed(mask);
+                        density(mask) = regionalDensity(mask);
                         acs(mask) = layer.acoustic.acs;
                         lower = upper;
                     end
@@ -118,6 +145,9 @@ classdef MediumConfigurationLogic
             MediumConfigurationLogic.validateRegion(config.background, 'Background');
             if config.alpha_power <= 0 || config.sound_speed_ref <= 0
                 error('Alpha power y velocidad de referencia deben ser positivos.');
+            end
+            if ~isscalar(config.bon_a) || ~isfinite(config.bon_a) || config.bon_a < 0
+                error('B/A debe ser un escalar no negativo; 0 significa modelo lineal.');
             end
             switch config.kind
                 case {'single_circle', 'single_shape', 'multiple'}
@@ -181,16 +211,17 @@ classdef MediumConfigurationLogic
             layers = [top, bottom];
         end
 
-        function map = densityMap(region, sizeValue, seed)
-            stream = RandStream('mt19937ar', 'Seed', max(0, round(seed)));
-            map = region.density * (1 + region.density_std * randn(stream, sizeValue));
+        function [soundSpeed, density] = regionMaps(region, gridSize, stream)
+            sigma = region.density_std;
+            soundSpeed = region.sound_speed * (1 + sigma * randn(stream, gridSize));
+            density = region.density * (1 + sigma * randn(stream, gridSize));
         end
 
         function mask = shapeMask(x, z, item, center)
             x0 = center(1); z0 = center(2); geometry = item.geometry_mm;
             switch item.shape
                 case 'circle'
-                    mask = (x - x0).^2 + (z - z0).^2 <= geometry(1)^2;
+                    mask = (x - x0).^2 + (z - z0).^2 < geometry(1)^2;
                 case 'ellipse'
                     mask = ((x - x0) / geometry(1)).^2 + ((z - z0) / geometry(2)).^2 <= 1;
                 case 'rectangle'

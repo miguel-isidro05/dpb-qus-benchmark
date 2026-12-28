@@ -16,10 +16,17 @@ classdef ProjectExplorerLogic
             app.RutadesalidaEditField.Editable = 'off';
 
             ProjectExplorerLogic.configureFileActions(app);
-            ProjectExplorerLogic.setCurrentFolder(app, rootFolder);
+            profileFolder = fullfile(fileparts(mfilename('fullpath')), 'code');
+            history = {};
+            if isfolder(profileFolder)
+                history = {rootFolder};
+                ProjectExplorerLogic.setCurrentFolder(app, profileFolder);
+            else
+                ProjectExplorerLogic.setCurrentFolder(app, rootFolder);
+            end
             ProjectExplorerLogic.setOutputParentFolder(app, ...
                 ProjectExplorerLogic.defaultOutputParentFolder(rootFolder));
-            setappdata(app.UIFigure, 'ProjectExplorerHistory', {});
+            setappdata(app.UIFigure, 'ProjectExplorerHistory', history);
             ProjectExplorerLogic.updateCurrentExperiment(app);
             ProjectExplorerLogic.refreshTree(app);
         end
@@ -119,19 +126,23 @@ classdef ProjectExplorerLogic
             ProjectExplorerLogic.setOutputParentFromSelection(app, selectedPath);
         end
 
-        function selectExperimentOutputFolder(app)
+        function selectExperimentOutputFolder(app, outputPath)
             % Tras guardar, deja sombreada la carpeta que contiene los
             % archivos del experimento para confirmar visualmente el destino.
-            experimentName = strtrim(char(string(app.NombreEditField.Value)));
-            outputPath = fullfile(ProjectExplorerLogic.getOutputParentFolder(app), ...
-                ProjectExplorerLogic.safeOutputName(experimentName));
             if ~isfolder(outputPath)
                 return
             end
 
+            outputParent = fileparts(outputPath);
+            % El árbol solo necesita mostrar la carpeta de salida. Recorrer
+            % otra vez todo el repositorio en cada Save retrasa la GUI.
+            ProjectExplorerLogic.navigateToFolder(app, outputParent);
             ProjectExplorerLogic.refreshTree(app);
             rootNode = app.Tree.Children(1);
             ProjectExplorerLogic.selectPath(app, rootNode, outputPath);
+            [~, outputName] = fileparts(outputPath);
+            app.RutadesalidaEditField.Value = fullfile( ...
+                ProjectExplorerLogic.outputParentLabel(outputParent), outputName);
         end
 
         function outputParentFolder = getOutputParentFolder(app)
@@ -163,7 +174,24 @@ classdef ProjectExplorerLogic
             if isfolder(selectedPath)
                 ProjectExplorerLogic.navigateToFolder(app, selectedPath);
                 ProjectExplorerLogic.refreshTree(app);
+            elseif isfile(selectedPath)
+                [~, name, ext] = fileparts(selectedPath);
+                if strcmpi(ext, '.m')
+                    % El doble clic sólo acepta el contrato de datos de los perfiles.
+                    if ~isempty(regexp(fileread(selectedPath), ...
+                            '(?m)^% QUS_GUI_CASE_JSON [^\r\n]+', 'once'))
+                        QUSConfigurationLogic.openPipelineFile(app, selectedPath);
+                    end
+                elseif strcmpi([name ext], 'LEEME_demo.md')
+                    edit(selectedPath);
+                end
             end
+        end
+
+        function showDemoProfiles(app)
+            folder = fullfile(fileparts(mfilename('fullpath')), 'code');
+            ProjectExplorerLogic.navigateToFolder(app, folder);
+            ProjectExplorerLogic.refreshTree(app);
         end
 
         function useSelectionAsTreeRoot(app)
@@ -376,6 +404,8 @@ classdef ProjectExplorerLogic
             end
 
             contextMenu = uicontextmenu(app.UIFigure);
+            uimenu(contextMenu, 'Text', 'Ver perfiles de demostración', ...
+                'MenuSelectedFcn', @(~, ~) ProjectExplorerLogic.showDemoProfiles(app));
             uimenu(contextMenu, 'Text', 'Copiar', 'MenuSelectedFcn', ...
                 @(~, ~) ProjectExplorerLogic.copySelection(app));
             uimenu(contextMenu, 'Text', 'Cortar', 'MenuSelectedFcn', ...
@@ -394,6 +424,7 @@ classdef ProjectExplorerLogic
                 @(~, ~) ProjectExplorerLogic.deleteSelection(app));
 
             app.Tree.ContextMenu = contextMenu;
+            app.Tree.DoubleClickedFcn = @(~, event) ProjectExplorerLogic.enterDoubleClickedFolder(app, event);
             app.UIFigure.WindowKeyPressFcn = @(~, event) ProjectExplorerLogic.handleKeyPress(app, event);
             contextMenu.ContextMenuOpeningFcn = @(~, event) ...
                 ProjectExplorerLogic.selectContextNode(app, event);
@@ -540,12 +571,14 @@ classdef ProjectExplorerLogic
             currentFolder = fileparts(helperFile);
 
             while true
-                hasGit = isfolder(fullfile(currentFolder, '.git'));
+                gitPath = fullfile(currentFolder, '.git');
+                hasGit = isfolder(gitPath) || isfile(gitPath);
+                hasApp = isfile(fullfile(currentFolder, 'apps', 'App_v5.mlapp'));
                 hasCode = isfolder(fullfile(currentFolder, 'code'));
                 hasApps = isfolder(fullfile(currentFolder, 'apps'));
                 hasSrc = isfolder(fullfile(currentFolder, 'src'));
                 hasConfig = isfolder(fullfile(currentFolder, 'config'));
-                looksLikeProject = hasGit || (hasCode && (hasApps || hasSrc || hasConfig));
+                looksLikeProject = hasGit || hasApp || (hasCode && (hasApps || hasSrc || hasConfig));
 
                 if looksLikeProject
                     rootFolder = currentFolder;

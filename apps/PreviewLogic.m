@@ -118,9 +118,9 @@ classdef PreviewLogic
 
         function drawEmptyPreview(handles)
             PreviewLogic.drawEmptyGrid(handles.geometryAxes, ...
-                'Geometry preview', 'x [cm]', 'z [cm]');
+                'Geometry', 'x [cm]', 'z [cm]');
             PreviewLogic.drawEmptyGrid(handles.mediumAxes, ...
-                'Medium preview', 'x [cm]', 'z [cm]');
+                'Medium', 'x [cm]', 'z [cm]');
             if isfield(handles, 'soundSpeedAxes') && isvalid(handles.soundSpeedAxes)
                 PreviewLogic.drawEmptyGrid(handles.soundSpeedAxes, ...
                     'Sound speed', 'x lateral [cm]', 'z [cm]');
@@ -130,9 +130,9 @@ classdef PreviewLogic
                     'ACS', 'x lateral [cm]', 'z [cm]');
             end
             PreviewLogic.drawEmptyGrid(handles.timeAxes, ...
-                'Signal preview', 'Time [µs]', 'Pressure [MPa]');
+                'Signal', 'Time [µs]', 'Pressure [MPa]');
             PreviewLogic.drawEmptyGrid(handles.frequencyAxes, ...
-                'Spectrum preview', 'Frequency [MHz]', 'Amplitude [MPa]');
+                'Spectrum', 'Frequency [MHz]', 'Amplitude [MPa]');
         end
 
         function drawEmptyGrid(axesHandle, titleText, xLabelText, yLabelText)
@@ -173,6 +173,7 @@ classdef PreviewLogic
 
         function onMainControlChanged(app)
             QUSConfigurationLogic.updateCalculatedTime(app);
+            PreviewLogic.refreshIfAvailable(app);
         end
 
         function configuration = readConfiguration(app)
@@ -180,6 +181,8 @@ classdef PreviewLogic
                 QUSConfigurationLogic.currentGridSize(app);
             configuration.ppw = app.ResolucinEditField.Value;
             configuration.pmlLayers = app.PMLCantcapasEditField.Value;
+            configuration.pmlLateralLayers = configuration.pmlLayers;
+            configuration.pmlMode = 'manual';
             configuration.cfl = app.CFLEditField.Value;
             configuration.depth = app.DimensionesEditField.Value;
             configuration.soundSpeed = app.VelsonidoEditField.Value;
@@ -212,6 +215,7 @@ classdef PreviewLogic
                 configuration.emitterAxial = NaN;
                 configuration.emitterLateral = NaN;
                 configuration.rotation = NaN;
+                configuration.focusedRxAperture = 'max_depth';
                 return
             end
 
@@ -224,7 +228,15 @@ classdef PreviewLogic
             configuration.emitterAxial = state.advanced.transducer.base_translation_x;
             configuration.emitterLateral = state.advanced.transducer.base_translation_y;
             configuration.rotation = state.advanced.transducer.rotation;
+            configuration.focusedRxAperture = state.advanced.transducer.focused_rx_aperture;
+            configuration.pmlLateralLayers = state.advanced.computation.pml_size_y;
+            configuration.pmlMode = state.advanced.computation.pml_mode;
             configuration.nLines = state.advanced.transducer.n_lines;
+            configuration.steeringAnglesDeg = ...
+                state.advanced.transducer.steering_angles_deg;
+            configuration.syntheticApertureStride = ...
+                state.advanced.transducer.synthetic_aperture_stride;
+            configuration.elementCount = state.advanced.transducer.element_count;
             configuration.densityStd = state.advanced.medium.density_std;
             configuration.homAlpha = state.advanced.medium.hom_alpha;
             if isfield(state.advanced.medium, 'config')
@@ -241,9 +253,21 @@ classdef PreviewLogic
                 PreviewLogic.showIncomplete(axesHandle, 'Completa la geometría y el emisor para previsualizarlos.');
                 return
             end
+            if strcmp(configuration.beamMode, 'Focused')
+                [~, activeMask] = PreviewLogic.focusedAperture(configuration);
+                if isempty(activeMask)
+                    PreviewLogic.showIncomplete(axesHandle, ...
+                        'Apertura focalizada inválida: Tx debe caber dentro de Rx.');
+                    return
+                end
+            end
 
             PreviewLogic.drawDomain(axesHandle, configuration, true);
-            title(axesHandle, '2-D domain, PML and transmitter');
+            if strcmp(configuration.pmlMode, 'auto')
+                title(axesHandle, '2-D domain and transmitter; PML auto');
+            else
+                title(axesHandle, '2-D domain, PML and transmitter');
+            end
         end
 
         function drawMediumDomain(axesHandle, configuration)
@@ -254,7 +278,11 @@ classdef PreviewLogic
             end
 
             PreviewLogic.drawDomain(axesHandle, configuration, false);
-            title(axesHandle, 'Medium domain and PML');
+            if strcmp(configuration.pmlMode, 'auto')
+                title(axesHandle, 'Medium domain; PML auto');
+            else
+                title(axesHandle, 'Medium domain and PML');
+            end
         end
 
         function drawMediumProperties(handles, configuration)
@@ -278,11 +306,11 @@ classdef PreviewLogic
                 mediumConfig, axial * 10, lateral * 10, configuration.rngSeed);
 
             PreviewLogic.drawPropertyMap(handles.soundSpeedAxes, lateral, axial, soundSpeed, ...
-                'Sound speed', 'm/s', [], configuration);
+                'Sound speed (illustrative)', 'm/s', [], configuration);
             PreviewLogic.drawPropertyMap(handles.densityAxes, lateral, axial, density, ...
-                'Density', 'kg/m^3', [], configuration);
+                'Density (illustrative)', 'kg/m^3', [], configuration);
             PreviewLogic.drawPropertyMap(handles.absorptionAxes, lateral, axial, acs, ...
-                'ACS', 'ACS [dB/cm/MHz]', [0.35, 1.05], configuration);
+                'Ideal ACS', 'ACS [dB/cm/MHz]', [0.35, 1.05], configuration);
         end
 
         function drawPropertyMap(axesHandle, lateral, axial, mediumMap, titleText, colorbarText, limits, configuration)
@@ -310,17 +338,19 @@ classdef PreviewLogic
             xlabel(axesHandle, 'x lateral [cm]');
             ylabel(axesHandle, 'z [cm]');
 
-            % Los mapas contienen solamente el medio físico. El marco
-            % discontinuo marca la PML externa que también calcula k-Wave,
-            % de modo que Properties y Geometric comparten el mismo dominio.
+            % Los mapas ilustran el medio en una malla reducida, con una
+            % realización aleatoria distinta de la simulación RF completa.
+            % En modo auto k-Wave escoge la PML y no conocemos aquí su espesor.
             frame = PreviewLogic.geometryFrame(configuration);
             hold(axesHandle, 'on');
-            rectangle(axesHandle, 'Position', ...
-                [(frame.lateralMin - frame.pml) * 100, ...
-                 (frame.axialMin - frame.pml) * 100, ...
-                 (frame.lateralSize + 2 * frame.pml) * 100, ...
-                 (frame.axialSize + 2 * frame.pml) * 100], ...
-                'EdgeColor', [0.45 0.45 0.45], 'LineWidth', 1.1, 'LineStyle', '--');
+            if frame.showPml
+                rectangle(axesHandle, 'Position', ...
+                    [(frame.lateralMin - frame.pmlLateral) * 100, ...
+                     (frame.axialMin - frame.pmlAxial) * 100, ...
+                     (frame.lateralSize + 2 * frame.pmlLateral) * 100, ...
+                     (frame.axialSize + 2 * frame.pmlAxial) * 100], ...
+                    'EdgeColor', [0.45 0.45 0.45], 'LineWidth', 1.1, 'LineStyle', '--');
+            end
             rectangle(axesHandle, 'Position', ...
                 [frame.lateralMin * 100, frame.axialMin * 100, ...
                  frame.lateralSize * 100, frame.axialSize * 100], ...
@@ -338,13 +368,15 @@ classdef PreviewLogic
 
             % El pipeline usa PMLInside = false. La capa absorbente se
             % encuentra fuera de la malla física, no dentro de ella.
-            rectangle(axesHandle, 'Position', ...
-                [(frame.lateralMin - frame.pml) * 100, ...
-                 (frame.axialMin - frame.pml) * 100, ...
-                 (frame.lateralSize + 2 * frame.pml) * 100, ...
-                 (frame.axialSize + 2 * frame.pml) * 100], ...
-                'FaceColor', [0.92 0.92 0.92], ...
-                'EdgeColor', [0.45 0.45 0.45], 'LineWidth', 1.1, 'LineStyle', '--');
+            if frame.showPml
+                rectangle(axesHandle, 'Position', ...
+                    [(frame.lateralMin - frame.pmlLateral) * 100, ...
+                     (frame.axialMin - frame.pmlAxial) * 100, ...
+                     (frame.lateralSize + 2 * frame.pmlLateral) * 100, ...
+                     (frame.axialSize + 2 * frame.pmlAxial) * 100], ...
+                    'FaceColor', [0.92 0.92 0.92], ...
+                    'EdgeColor', [0.45 0.45 0.45], 'LineWidth', 1.1, 'LineStyle', '--');
+            end
             rectangle(axesHandle, 'Position', ...
                 [frame.lateralMin * 100, frame.axialMin * 100, ...
                  frame.lateralSize * 100, frame.axialSize * 100], ...
@@ -353,7 +385,13 @@ classdef PreviewLogic
 
             if showEmitter
                 PreviewLogic.drawEmitter(axesHandle, configuration);
-                PreviewLogic.drawFocus(axesHandle, configuration);
+                PreviewLogic.drawAcquisitionPattern(axesHandle, configuration);
+            end
+
+            if configuration.depth >= frame.axialMin && configuration.depth <= frame.axialMax
+                line(axesHandle, [frame.lateralMin, frame.lateralMax] * 100, ...
+                    [configuration.depth, configuration.depth] * 100, ...
+                    'Color', [0.45 0.45 0.45], 'LineStyle', ':', 'LineWidth', 0.9);
             end
 
             axis(axesHandle, 'equal');
@@ -366,16 +404,32 @@ classdef PreviewLogic
         end
 
         function drawEmitter(axesHandle, configuration)
-            apertureRx = configuration.focus / configuration.fNumberRx;
-            apertureTx = configuration.focus / configuration.fNumberTx;
-            elementCount = max(1, floor(apertureRx / configuration.elementPitch));
-            elementCount = min(elementCount, 128);
-            elementIndices = (0:elementCount - 1) - (elementCount - 1) / 2;
-            activeCount = min(elementCount, max(1, floor(apertureTx / configuration.elementPitch)));
-            activeMask = abs(elementIndices) <= (activeCount - 1) / 2;
+            isFocused = strcmp(configuration.beamMode, 'Focused');
+            if isFocused
+                [elementCount, activeMask] = PreviewLogic.focusedAperture(configuration);
+                elementIndices = (0:elementCount - 1) - (elementCount - 1) / 2;
+            else
+                elementCount = max(1, round(configuration.elementCount));
+                elementIndices = (0:elementCount - 1) - (elementCount - 1) / 2;
+                if any(strcmp(configuration.beamMode, ...
+                        {'Plane Wave', 'Plane Wave Compounding'}))
+                    activeMask = true(size(elementIndices)); % PW/PWC transmiten con todo el arreglo.
+                else
+                    activeMask = false(size(elementIndices));
+                    activeMask(1) = true; % Primer evento real del bucle SA.
+                end
+            end
 
             tangent = [sin(configuration.rotation), cos(configuration.rotation)];
-            center = [configuration.emitterAxial, configuration.emitterLateral];
+            eventLateral = configuration.emitterLateral;
+            if isFocused
+                % Se muestra el evento real más cercano al centro del barrido.
+                eventOffsets = ((0:configuration.nLines - 1) - ...
+                    (configuration.nLines - 1) / 2) * configuration.elementPitch;
+                [~, eventIndex] = min(abs(eventOffsets));
+                eventLateral = eventLateral + eventOffsets(eventIndex);
+            end
+            center = [configuration.emitterAxial, eventLateral];
             segmentHalfLength = configuration.elementWidth / 2;
 
             for index = 1:elementCount
@@ -395,30 +449,94 @@ classdef PreviewLogic
             end
         end
 
-        function drawFocus(axesHandle, configuration)
-            normal = [cos(configuration.rotation), -sin(configuration.rotation)];
-            focusPoint = [configuration.emitterAxial, configuration.emitterLateral] + ...
-                configuration.focus * normal;
-            plot(axesHandle, focusPoint(2) * 100, ...
-                (focusPoint(1) - configuration.emitterAxial) * 100, ...
-                'o', 'MarkerSize', 6, 'MarkerFaceColor', [0.85 0.35 0], ...
-                'MarkerEdgeColor', [0.25 0.12 0]);
+        function drawAcquisitionPattern(axesHandle, configuration)
+            % Representa los eventos que realmente recorre el .m: centros
+            % focales para Focused, ángulos para PWC y emisores para SA.
+            if strcmp(configuration.beamMode, 'Focused')
+                offsets = ((0:configuration.nLines - 1) - ...
+                    (configuration.nLines - 1) / 2) * configuration.elementPitch;
+                [~, eventIndex] = min(abs(offsets));
+                normal = [cos(configuration.rotation), -sin(configuration.rotation)];
+                focusCenter = [configuration.emitterAxial; ...
+                    configuration.emitterLateral + offsets(eventIndex)];
+                focusPoint = focusCenter + configuration.focus * normal(:);
+                xFocus = focusPoint(2) * 100;
+                zFocus = (focusPoint(1) - configuration.emitterAxial) * 100;
+                plot(axesHandle, xFocus, zFocus, 'o', 'MarkerSize', 6, ...
+                    'MarkerFaceColor', [0.85 0.30 0.02], ...
+                    'MarkerEdgeColor', [0.25 0.12 0]);
+                [receiveCount, activeMask] = PreviewLogic.focusedAperture(configuration);
+                elementIndices = (0:receiveCount - 1) - (receiveCount - 1) / 2;
+                activeIndices = elementIndices(activeMask);
+                eventCenterX = focusCenter(2);
+                apertureEdges = eventCenterX + ...
+                    [activeIndices(1) * configuration.elementPitch - configuration.elementWidth / 2, ...
+                     activeIndices(end) * configuration.elementPitch + configuration.elementWidth / 2];
+                for edge = apertureEdges
+                    line(axesHandle, [edge * 100, xFocus], [0, zFocus], ...
+                        'Color', [0.05 0.05 0.05], 'LineStyle', '--', ...
+                        'LineWidth', 1.1);
+                end
+            elseif any(strcmp(configuration.beamMode, ...
+                    {'Plane Wave', 'Plane Wave Compounding'}))
+                angles = configuration.steeringAnglesDeg(:).';
+                if strcmp(configuration.beamMode, 'Plane Wave')
+                    angles = angles(1);
+                end
+                rayLength = 0.72 * configuration.depth;
+                for index = 1:numel(angles)
+                    theta = deg2rad(angles(index));
+                    direction = [sin(theta), cos(theta)]; % [x,z] del evento angular.
+                    startPoint = [configuration.emitterLateral, 0];
+                    endPoint = startPoint + rayLength * direction;
+                    line(axesHandle, [startPoint(1), endPoint(1)] * 100, ...
+                        [startPoint(2), endPoint(2)] * 100, ...
+                        'Color', [0.05 0.05 0.05], 'LineStyle', '--', ...
+                        'LineWidth', 1.1);
+                end
+            end
+        end
+
+        function [elementCount, activeMask] = focusedAperture(configuration)
+            % Misma regla de apertura y desactivación que el .m generado.
+            if strcmp(configuration.focusedRxAperture, 'focus')
+                elementCount = floor(configuration.focus / ...
+                    configuration.fNumberRx / configuration.elementPitch);
+            else
+                elementCount = ceil(configuration.depth / ...
+                    configuration.fNumberRx / configuration.elementPitch);
+            end
+            activeCount = floor(configuration.focus / ...
+                configuration.fNumberTx / configuration.elementPitch);
+            if elementCount < 1 || activeCount < 1 || activeCount > elementCount
+                activeMask = [];
+                return
+            end
+            inactiveCount = elementCount - activeCount;
+            leftInactive = floor(inactiveCount / 2);
+            rightInactive = ceil(inactiveCount / 2);
+            activeMask = false(1, elementCount);
+            activeMask(leftInactive + 1:elementCount - rightInactive) = true;
         end
 
         function frame = geometryFrame(configuration)
-            % El dominio numérico de k-Wave está centrado en cero, pero la
-            % interfaz se expresa respecto a la superficie del transductor.
-            % La profundidad configurada define el intervalo físico que se
-            % adquiere: z = 0 en el emisor y z = depth al final de la imagen.
-            % base_translation solo posiciona el array dentro de k-Wave; no
-            % debe desplazar el origen mostrado al usuario.
-            frame.axialSize = configuration.depth;
-            frame.lateralSize = configuration.lateralSize;
-            frame.pml = configuration.pmlLayers * configuration.dx;
-            frame.lateralMin = -configuration.lateralSize / 2;
-            frame.lateralMax = configuration.lateralSize / 2;
-            frame.axialMin = 0;
-            frame.axialMax = configuration.depth;
+            % Replica la discretización del pipeline: roundEven del tamaño
+            % solicitado y coordenadas del kWaveGrid centradas en cero. El eje
+            % z se expresa respecto al emisor, por eso una traslación axial
+            % distinta de -Nx*dx/2 queda visible en lugar de ser ocultada.
+            nx = 2 * round((configuration.axialSize / configuration.dx) / 2);
+            ny = 2 * round((configuration.lateralSize / configuration.dx) / 2);
+            axialGrid = ((0:nx - 1) - floor(nx / 2)) * configuration.dx;
+            lateralGrid = ((0:ny - 1) - floor(ny / 2)) * configuration.dx;
+            frame.axialMin = axialGrid(1) - configuration.emitterAxial;
+            frame.axialMax = axialGrid(end) - configuration.emitterAxial;
+            frame.lateralMin = lateralGrid(1);
+            frame.lateralMax = lateralGrid(end);
+            frame.axialSize = frame.axialMax - frame.axialMin;
+            frame.lateralSize = frame.lateralMax - frame.lateralMin;
+            frame.showPml = strcmp(configuration.pmlMode, 'manual');
+            frame.pmlAxial = double(frame.showPml) * configuration.pmlLayers * configuration.dx;
+            frame.pmlLateral = double(frame.showPml) * configuration.pmlLateralLayers * configuration.dx;
         end
 
         function setGeometryLimits(axesHandle, frame)
@@ -430,10 +548,10 @@ classdef PreviewLogic
             % solver. Así ninguna pestaña oculta parte de lo que se calcula.
             margin = max(0.002, 0.08 * max(frame.axialSize, frame.lateralSize));
             for axesHandle = axesHandles
-                xlim(axesHandle, [(frame.lateralMin - frame.pml - margin) * 100, ...
-                    (frame.lateralMax + frame.pml + margin) * 100]);
-                ylim(axesHandle, [(frame.axialMin - frame.pml - margin) * 100, ...
-                    (frame.axialMax + frame.pml + margin) * 100]);
+                xlim(axesHandle, [(frame.lateralMin - frame.pmlLateral - margin) * 100, ...
+                    (frame.lateralMax + frame.pmlLateral + margin) * 100]);
+                ylim(axesHandle, [(frame.axialMin - frame.pmlAxial - margin) * 100, ...
+                    (frame.axialMax + frame.pmlAxial + margin) * 100]);
             end
         end
 
