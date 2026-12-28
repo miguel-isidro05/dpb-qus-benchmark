@@ -8,6 +8,8 @@ La primera etapa consiste en construir una simulación reproducible de un medio 
 
 ## Demo de App_v5 en MATLAB
 
+[![Demo animada de S4 en App_v5](apps/demo/App_v5_MVP.webp)](apps/demo/App_v5_MVP.mp4)
+
 [Ver la demo de App_v5 en MP4](apps/demo/App_v5_MVP.mp4) | [Descargar el video](https://raw.githubusercontent.com/miguel-isidro05/dpb-qus-benchmark/main/apps/demo/App_v5_MVP.mp4)
 
 El MVP permite abrir un experimento, inspeccionar el medio acústico, cambiar las semillas y guardar una variante para el clúster. La demo recorre S4 del perfil S1–S8 Rx67 y vuelve a abrir la variante en MATLAB.
